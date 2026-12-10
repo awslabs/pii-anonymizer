@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "pii-anonymizer"
 version = "0.1.0"
 description = "PII Anonymization & Redaction System using AWS Bedrock and Textract"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 
@@ -15,7 +15,7 @@ dependencies = [
     "aws-xray-sdk>=2.14.0",
     "pypdfium2>=4.30.0",
     "pypdf>=6.21.4",
-    "pillow>=12.3.0",  # CVE-2026-25990 fix
+    "pillow>=13.0.0",  # CVE-2026-96639 fix
     "python-docx>=0.8.11",
     "openpyxl>=3.0.10",
     "faker>=30.0.0",

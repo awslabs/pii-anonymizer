@@ -74,6 +74,7 @@ else
     pip install -r requirements_lambda.txt \
         -t layers/lambda_layer/python/ \
         --platform manylinux2014_x86_64 \
+        --platform manylinux_2_28_x86_64 \
         --implementation cp \
         --python-version 3.13 \
         --only-binary=:all: \
