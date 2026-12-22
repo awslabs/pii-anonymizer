@@ -33,6 +33,22 @@ from helpers.config_loader import load_config
 from helpers.model_config_helper import get_show_bounding_boxes
 
 
+def incomplete_redaction_error(not_redacted, no_synthetic):
+    """Return an error message if any detected PII was not redacted.
+
+    ``not_redacted`` values remain in the output verbatim and
+    ``no_synthetic`` values had no replacement to apply; either means the
+    output must not be reported as a successful redaction.
+    """
+    if not_redacted or no_synthetic:
+        return (
+            f"Redaction incomplete: {not_redacted} detected value(s) not "
+            f"redacted, {no_synthetic} without a synthetic replacement; "
+            "refusing to mark the job complete"
+        )
+    return None
+
+
 def _get_ddb(job_id):
     table_name = os.environ.get("DYNAMODB_TABLE_NAME")
     if table_name and job_id:
@@ -83,7 +99,15 @@ def _handle(event, context):
     logger.info(f"[READ] detections={len(detections)} file_type={file_type}")
 
     if not detections:
-        logger.info(f"[SKIP] No detections for {filename}")
+        # Explicit zero: detection completed and reported no PII. Parse or
+        # chunk failures raise earlier and never reach this branch, so this
+        # is distinguishable from a silently failed detection.
+        if det_data.get("failed_chunks"):
+            raise RuntimeError(
+                "Detection reported failed chunks but zero detections; "
+                "refusing to treat the file as clean"
+            )
+        logger.info(f"[SKIP] Explicit zero detections for {filename}")
         # Overwrite any stale redaction report from a PRIOR run of the same file.
         # Without this, re-running a file that previously had detections leaves
         # the old report in place and the UI shows the prior run's numbers.
@@ -103,6 +127,9 @@ def _handle(event, context):
             "unique_pii_values": 0,
             "unique_replaced": 0,
             "status": "skip",
+            "detection_status": "explicit_zero",
+            "not_redacted": 0,
+            "no_synthetic": 0,
             "mappings": [],
         }
         try:
@@ -120,7 +147,9 @@ def _handle(event, context):
         return {
             "source_key": source_key,
             "status": "skip",
+            "detection_status": "explicit_zero",
             "replaced": 0,
+            "not_redacted": 0,
         }
 
     # Build PII mapping
@@ -304,6 +333,24 @@ def _handle(event, context):
         f"[END] Redact | file={filename} replaced={replaced_count} rasterized={rasterized_count} not_redacted={not_redacted_count} no_synthetic={no_synthetic_count} elapsed={elapsed:.1f}s"
     )
 
+    error = incomplete_redaction_error(not_redacted_count, no_synthetic_count)
+    if error:
+        # Fail closed: the uploaded output still contains detected PII, so
+        # remove it, mark the job FAILED (never REDACT_COMPLETE), and raise
+        # so lambda_handler records the failed file. The report above is
+        # kept for diagnosis.
+        try:
+            s3_client.delete_object(Bucket=output_bucket, Key=output_key)
+            logger.error(f"[FAIL-CLOSED] Deleted incomplete output {output_key}")
+        except Exception as delete_error:  # noqa: BLE001
+            logger.error(
+                f"[FAIL-CLOSED] Could not delete incomplete output "
+                f"{output_key}: {delete_error}"
+            )
+        if ddb:
+            ddb.update_job_status(job_id, "FAILED", timestamp=ts)
+        raise RuntimeError(error)
+
     if ddb:
         ddb.update_job_status(job_id, "REDACT_COMPLETE", timestamp=ts)
 
@@ -311,6 +358,7 @@ def _handle(event, context):
         "source_key": source_key,
         "status": "ok",
         "replaced": replaced_count,
+        "not_redacted": 0,
     }
 
 
