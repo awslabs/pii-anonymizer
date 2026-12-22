@@ -121,6 +121,43 @@ def _extract_words(transcript_json):
 # ---------------------------------------------------------------------------
 
 
+def parse_audio_detections(content):
+    """Parse the audio detector's JSON array, failing closed.
+
+    An explicit ``[]`` is a valid zero-detection result. Anything
+    unparseable or malformed raises instead of silently returning [],
+    which would ship the transcript as if it contained no PII.
+    """
+    match = re.search(r"\[.*\]", content or "", re.DOTALL)
+    if not match:
+        raise RuntimeError(
+            "Audio detection response contained no JSON array; "
+            "refusing to treat it as zero detections"
+        )
+    try:
+        raw_detections = json.loads(match.group(0))
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"Audio detection response was not valid JSON: {e}; "
+            "refusing to treat it as zero detections"
+        ) from e
+    if not isinstance(raw_detections, list):
+        raise RuntimeError("Audio detection output is not a JSON array")
+    detections = []
+    for pii in raw_detections:
+        if not isinstance(pii, dict) or not pii.get("text") or not pii.get("type"):
+            raise RuntimeError(f"Malformed audio detection item: {pii!r}")
+        detections.append(
+            {
+                "content": pii["text"],
+                "type": str(pii["type"]).lower(),
+                "confidence": 0.9,
+                "detection_source": "llm",
+            }
+        )
+    return detections
+
+
 def detect_pii_audio(source_bucket, source_key, config, bedrock_runtime, s3_client):
     """
     Detect PII in an audio file.
@@ -186,24 +223,16 @@ def detect_pii_audio(source_bucket, source_key, config, bedrock_runtime, s3_clie
     # also warns on truncation. Same helper the text/vision paths use.
     from validation.model_schemas import safe_get_response_content
 
+    from validation.model_schemas import is_truncated_response
+
+    if is_truncated_response(response):
+        raise RuntimeError(
+            "Detection response truncated (model output-token limit hit) — PII "
+            "would be incomplete."
+        )
     content = safe_get_response_content(response).strip()
     usage = response.get("usage", {})
-
-    # Parse PII detections
-    match = re.search(r"\[.*\]", content, re.DOTALL)
-    raw_detections = json.loads(match.group(0)) if match else []
-
-    # Convert to standard detection format
-    detections = []
-    for pii in raw_detections:
-        detections.append(
-            {
-                "content": pii["text"],
-                "type": pii["type"].lower(),
-                "confidence": 0.9,
-                "detection_source": "llm",
-            }
-        )
+    detections = parse_audio_detections(content)
 
     token_usage = {
         "input_tokens": usage.get("inputTokens", 0),

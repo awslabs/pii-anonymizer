@@ -13,10 +13,13 @@ Uses 3-step pipeline:
 
 import csv
 import io
+import math
 import os
+import re
 import tempfile
 import logging
 import json
+from datetime import date, datetime, time
 
 import openpyxl
 
@@ -31,6 +34,109 @@ from core.text_replacer import replace_pii_in_text
 from helpers.token_tracker import TokenTracker
 
 logger = logging.getLogger(__name__)
+
+
+def _scalar_to_text(value):
+    """Return the canonical text form of a scalar cell/JSON value, or None.
+
+    Extraction and replacement must agree on this form: the detector sees
+    the extracted text and returns it as a mapping key, and the replace
+    stage formats the stored value the same way to find that key. Numeric
+    values therefore render without a trailing ".0" (an SSN or phone
+    number stored as a number reads as its digits), and dates render in
+    ISO form, with a midnight datetime rendering as a plain date.
+
+    Booleans return None: bool is a subclass of int, but a True/False flag
+    is not an identifier, and rendering it as "1"/"0" or "True"/"False"
+    would only add noise to detection. Empty strings, None, and
+    non-finite floats also return None.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        if value.is_integer() and abs(value) < 1e16:
+            return str(int(value))
+        return format(value, ".15g")
+    # datetime is a subclass of date, so it must be checked first.
+    if isinstance(value, datetime):
+        if value.time() == time.min:
+            return value.date().isoformat()
+        return value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, time):
+        return value.isoformat()
+    return None
+
+
+def _replacement_for_cell(original, new_text):
+    """Convert replacement text back to the original cell's type if possible.
+
+    A numeric cell replaced by a numeric synthetic value stays numeric and
+    a date cell replaced by an ISO date stays a date, so the redacted
+    workbook keeps the column types of the source. Anything that does not
+    parse cleanly as the original type (for example a formatted synthetic
+    SSN such as "999-99-9999" for a numeric cell, or a "[REDACTED]"
+    marker) is written as text, which still removes the original value.
+    """
+    if isinstance(original, bool) or isinstance(original, str):
+        return new_text
+    if isinstance(original, int):
+        # Reject leading zeros: "001234567" as an int would lose them.
+        if re.fullmatch(r"-?(?:0|[1-9]\d*)", new_text):
+            return int(new_text)
+        return new_text
+    if isinstance(original, float):
+        if re.fullmatch(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", new_text):
+            return float(new_text)
+        return new_text
+    if isinstance(original, datetime):
+        try:
+            return datetime.fromisoformat(new_text)
+        except ValueError:
+            pass
+        try:
+            parsed_date = date.fromisoformat(new_text)
+        except ValueError:
+            return new_text
+        return datetime.combine(parsed_date, time.min, tzinfo=original.tzinfo)
+    if isinstance(original, date):
+        try:
+            return date.fromisoformat(new_text)
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(new_text).date()
+        except ValueError:
+            return new_text
+    if isinstance(original, time):
+        try:
+            return time.fromisoformat(new_text)
+        except ValueError:
+            return new_text
+    return new_text
+
+
+class _JsonObject:
+    """A JSON object kept as ordered key/value pairs.
+
+    json.loads normally builds a dict, which silently collapses duplicate
+    keys and loses every value but the last. Keeping the pairs preserves
+    duplicates (and document order) so PII under an earlier duplicate key
+    is still extracted. A dedicated type is needed because a plain list
+    of pairs would be indistinguishable from a JSON array.
+    """
+
+    __slots__ = ("pairs",)
+
+    def __init__(self, pairs):
+        self.pairs = pairs
 
 
 def _token_bound_chunks(raw_chunks, cc):
@@ -122,17 +228,26 @@ def detect_pii_excel(source_bucket, source_key, config, bedrock_runtime, s3_clie
 
 
 def extract_text_from_excel(xlsx_path):
-    """Extract all text from an Excel workbook (all sheets)."""
+    """Extract all cell values from an Excel workbook (all sheets).
+
+    String, numeric, and date/datetime cells are all extracted, each as
+    text (see _scalar_to_text): an SSN, phone number, or date of birth
+    stored as a number or a date cell is PII just as much as the same
+    value stored as a string, and must reach the detector. Boolean and
+    empty cells are skipped.
+    """
     wb = openpyxl.load_workbook(xlsx_path)
     sheets_data = []
     all_text = []
     for sheet in wb.worksheets:
-        cells = [
-            {"sheet": sheet.title, "cell": c.coordinate, "value": str(c.value).strip()}
-            for row in sheet.iter_rows()
-            for c in row
-            if c.value and isinstance(c.value, str) and str(c.value).strip()
-        ]
+        cells = []
+        for row in sheet.iter_rows():
+            for c in row:
+                text = _scalar_to_text(c.value)
+                if text is not None:
+                    cells.append(
+                        {"sheet": sheet.title, "cell": c.coordinate, "value": text}
+                    )
         sheets_data.append({"sheet_name": sheet.title, "cells": cells})
         all_text.extend([c["value"] for c in cells])
 
@@ -210,24 +325,43 @@ def detect_pii_csv(source_bucket, source_key, config, bedrock_runtime, s3_client
 
 
 def extract_text_from_json(json_text):
-    """Recursively extract all string values from JSON."""
-    import json as json_mod
+    """Recursively extract keys and scalar values from JSON.
 
-    data = json_mod.loads(json_text)
+    Object keys are extracted as well as values, because a key can itself
+    be PII (for example an email address used as a key), and numeric
+    values are extracted in text form, because an SSN or phone number
+    stored as a JSON number is still PII. Duplicate keys are preserved
+    via object_pairs_hook instead of being collapsed by json.loads, so a
+    value under an earlier duplicate key is not lost.
+
+    Returns a list of {"path", "value"} dicts in document order, with
+    "value" always text. A key entry's path is the key's path with a
+    "#key" suffix (for example "john@example.com#key", or
+    "contact.email#key" for a nested key), which distinguishes it from
+    the value entry at the same path. Duplicate keys produce repeated
+    paths, one entry per occurrence, in order. Boolean and null values
+    are skipped.
+    """
+    data = json.loads(json_text, object_pairs_hook=_JsonObject)
     values = []
 
     def _extract(obj, path=""):
-        if isinstance(obj, str) and obj.strip():
-            values.append({"path": path, "value": obj.strip()})
-        elif isinstance(obj, dict):
-            for k, v in obj.items():
-                _extract(v, f"{path}.{k}" if path else k)
+        if isinstance(obj, _JsonObject):
+            for k, v in obj.pairs:
+                key_path = f"{path}.{k}" if path else k
+                if k.strip():
+                    values.append({"path": f"{key_path}#key", "value": k.strip()})
+                _extract(v, key_path)
         elif isinstance(obj, list):
             for i, v in enumerate(obj):
                 _extract(v, f"{path}[{i}]")
+        else:
+            text = _scalar_to_text(obj)
+            if text is not None:
+                values.append({"path": path, "value": text})
 
     _extract(data)
-    logger.info(f"Extracted {len(values)} string values from JSON")
+    logger.info(f"Extracted {len(values)} keys/values from JSON")
     return values
 
 
@@ -281,7 +415,18 @@ def detect_pii_json(source_bucket, source_key, config, bedrock_runtime, s3_clien
 
 
 def replace_pii_in_excel(xlsx_path, output_path, pii_mapping):
-    """Replace PII in Excel workbook using exact, normalized, and fuzzy matching."""
+    """Replace PII in an Excel workbook using the given mapping.
+
+    String, numeric, and date/datetime cells are all checked: numeric
+    and date cells are formatted with _scalar_to_text, the same form
+    extraction produced, so a mapping key detected from such a cell
+    matches here. Mapping keys are therefore the text forms of the
+    original values (for example "123456789" for a numeric SSN cell and
+    "1990-01-15" for a date cell). A replaced cell keeps its original
+    type when the synthetic value parses as that type, and is written
+    as text otherwise (see _replacement_for_cell). Boolean and empty
+    cells are left untouched.
+    """
     wb = openpyxl.load_workbook(xlsx_path)
     found_originals = set()
     replacements = 0
@@ -291,16 +436,26 @@ def replace_pii_in_excel(xlsx_path, output_path, pii_mapping):
     for sheet in wb.worksheets:
         for row in sheet.iter_rows():
             for cell in row:
-                if cell.value and isinstance(cell.value, str):
-                    all_text.append(str(cell.value))
-                    new_val, cell_found, cell_count, cell_match_types, _ = (
-                        replace_pii_in_text(str(cell.value), pii_mapping)
-                    )
-                    if cell_count > 0:
-                        cell.value = new_val
-                        found_originals.update(cell_found)
-                        replacements += cell_count
-                        all_match_types.update(cell_match_types)
+                if isinstance(cell.value, str):
+                    # Keep the raw string, including surrounding whitespace,
+                    # as before; only the replacement result is written back.
+                    cell_text = cell.value if cell.value.strip() else None
+                else:
+                    cell_text = _scalar_to_text(cell.value)
+                if cell_text is None:
+                    continue
+                all_text.append(cell_text)
+                new_val, cell_found, cell_count, cell_match_types, _ = (
+                    replace_pii_in_text(cell_text, pii_mapping)
+                )
+                # cell_found, not cell_count: the replacer counts a
+                # placeholder even when a short value fails its
+                # word-boundary check and nothing was replaced.
+                if cell_found:
+                    cell.value = _replacement_for_cell(cell.value, new_val)
+                    found_originals.update(cell_found)
+                    replacements += cell_count
+                    all_match_types.update(cell_match_types)
 
     source_text = " ".join(all_text)
     not_found = len(pii_mapping) - len(found_originals)
