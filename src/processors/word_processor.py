@@ -13,6 +13,7 @@ import tempfile
 import logging
 
 from docx import Document
+from docx.text.paragraph import Paragraph
 
 from helpers.model_config_helper import (
     get_inference_config_from_yaml,
@@ -110,6 +111,93 @@ def _build_page_map(doc):
     return page_map
 
 
+_HEADER_FOOTER_ATTRS = (
+    "header",
+    "footer",
+    "first_page_header",
+    "first_page_footer",
+    "even_page_header",
+    "even_page_footer",
+)
+
+
+def _iter_table_paragraphs(tables):
+    """Yield paragraphs in tables, including tables nested in cells."""
+    for table in tables:
+        for row in table.rows:
+            for cell in row.cells:
+                yield from cell.paragraphs
+                yield from _iter_table_paragraphs(cell.tables)
+
+
+def _comment_elements(doc):
+    """Return the w:comment elements, or [] if the document has no comments.
+
+    Reads the comments part directly instead of doc.comments: that API only
+    exists in newer python-docx versions, and merely accessing it creates an
+    empty comments part in documents that have none.
+    """
+    for part in doc.part.package.iter_parts():
+        if str(part.partname).endswith("/comments.xml"):
+            return list(part._element.iter(f"{WPML_NS}comment"))
+    return []
+
+
+def _supplementary_paragraphs(doc):
+    """Paragraphs outside the document body: headers, footers, and comments.
+
+    These are not reachable via doc.paragraphs/doc.tables, so PII in them
+    would otherwise be neither detected nor replaced. Linked headers/footers
+    are skipped: they have no definition of their own and inherit the
+    previous section's, which is already included. Touching their paragraphs
+    would also create empty header/footer parts in the saved document.
+    """
+    paragraphs = []
+    seen_parts = set()
+    for section in doc.sections:
+        for attr in _HEADER_FOOTER_ATTRS:
+            header_footer = getattr(section, attr, None)
+            if header_footer is None or header_footer.is_linked_to_previous:
+                continue
+            partname = str(header_footer.part.partname)
+            if partname in seen_parts:
+                continue
+            seen_parts.add(partname)
+            paragraphs.extend(header_footer.paragraphs)
+            paragraphs.extend(_iter_table_paragraphs(header_footer.tables))
+
+    for comment in _comment_elements(doc):
+        paragraphs.extend(Paragraph(para, doc) for para in comment.iter(f"{WPML_NS}p"))
+
+    # Merged table cells report the same paragraph per grid position spanned.
+    seen = set()
+    unique = []
+    for para in paragraphs:
+        if id(para._p) not in seen:
+            seen.add(id(para._p))
+            unique.append(para)
+    return unique
+
+
+def _all_paragraphs(doc):
+    """Every paragraph that can hold replaceable text, deduplicated.
+
+    Deduplication by element covers merged table cells, which python-docx
+    reports once per grid position they span.
+    """
+    paragraphs = list(doc.paragraphs)
+    paragraphs.extend(_iter_table_paragraphs(doc.tables))
+    paragraphs.extend(_supplementary_paragraphs(doc))
+
+    seen = set()
+    unique = []
+    for para in paragraphs:
+        if id(para._p) not in seen:
+            seen.add(id(para._p))
+            unique.append(para)
+    return unique
+
+
 def _build_page_chunks(doc):
     """Build {page_id: text} chunks for concurrent detection.
     Falls back to single chunk if no page breaks found."""
@@ -145,9 +233,28 @@ def _build_page_chunks(doc):
         except Exception as e:
             logger.warning(f"Skipping malformed table: {e}")
 
-    if table_texts:
+    # Header/footer/comment text (incl. comment authors) is not in the body
+    # either; append it the same way so it is scanned for PII.
+    supplementary_texts = [
+        para.text.strip()
+        for para in _supplementary_paragraphs(doc)
+        if para.text.strip()
+    ]
+    supplementary_texts.extend(
+        author
+        for author in (
+            comment.get(f"{WPML_NS}author") for comment in _comment_elements(doc)
+        )
+        if author and author.strip()
+    )
+
+    extra_texts = table_texts + supplementary_texts
+    if extra_texts:
         last_key = list(pages.keys())[-1] if pages else "Page 1"
-        pages[last_key] = pages.get(last_key, "") + "\n" + "\n".join(table_texts)
+        existing = pages.get(last_key, "")
+        pages[last_key] = (
+            "\n".join([existing] + extra_texts) if existing else "\n".join(extra_texts)
+        )
 
     if not pages:
         all_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
@@ -190,55 +297,45 @@ def replace_pii_in_word(docx_path, output_path, pii_mapping):
         ph_count += 1
         return "\ue000" + "\ue001" * (n + 1) + "\ue000"
 
+    # Body, tables, headers, footers, and comments. Comment authors are
+    # attributes rather than paragraph text, so they are handled alongside.
+    paragraphs = _all_paragraphs(doc)
+    comment_elements = _comment_elements(doc)
+    author_attr = f"{WPML_NS}author"
+
+    def _replace_everywhere(orig, replacement):
+        count = 0
+        for para in paragraphs:
+            if orig in para.text and para.runs:
+                count += _replace_in_runs(para.runs, orig, replacement)
+        for comment in comment_elements:
+            author = comment.get(author_attr)
+            if author and orig in author:
+                comment.set(author_attr, author.replace(orig, replacement))
+                count += 1
+        return count
+
     # Pass 1: Replace originals with placeholders
     for orig, syn in sorted_mapping:
         ph = _make_ph()
-        matched = False
-        for para in doc.paragraphs:
-            if orig in para.text and para.runs:
-                count = _replace_in_runs(para.runs, orig, ph)
-                replacements += count
-                if count:
-                    matched = True
-
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    if orig in cell.text:
-                        for para in cell.paragraphs:
-                            if para.runs:
-                                count = _replace_in_runs(para.runs, orig, ph)
-                                replacements += count
-                                if count:
-                                    matched = True
-
-        if matched:
+        count = _replace_everywhere(orig, ph)
+        replacements += count
+        if count:
             found_originals.add(orig)
             placeholders[ph] = syn
 
     # Pass 2: Swap placeholders with synthetic values
     for ph, syn in placeholders.items():
-        for para in doc.paragraphs:
-            if ph in para.text and para.runs:
-                _replace_in_runs(para.runs, ph, syn)
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    if ph in cell.text:
-                        for para in cell.paragraphs:
-                            if para.runs:
-                                _replace_in_runs(para.runs, ph, syn)
+        _replace_everywhere(ph, syn)
 
     not_found = len(pii_mapping) - len(found_originals)
     if not_found:
         missing = [k for k in pii_mapping if k not in found_originals]
         covered = [m for m in missing if any(m in r for r in found_originals)]
         # Build source text to check for hallucinated detections
-        source_text = "\n".join(p.text for p in doc.paragraphs)
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    source_text += "\n" + cell.text
+        source_text = "\n".join(p.text for p in paragraphs)
+        for comment in comment_elements:
+            source_text += "\n" + (comment.get(author_attr) or "")
         hallucinated = [m for m in missing if m not in covered and m not in source_text]
         truly_missing = len(missing) - len(covered) - len(hallucinated)
         if covered:
