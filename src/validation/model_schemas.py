@@ -86,11 +86,15 @@ class ImageBasedOutput:
     def from_dict(cls, data: Dict) -> "ImageBasedOutput":
         """Parse and validate image-based output"""
         if not isinstance(data, dict):
-            logger.warning("Invalid output format, returning empty")
-            return cls()
+            raise ValueError("Detection output is not a JSON object")
+        items = data.get("pii_detections")
+        if not isinstance(items, list):
+            raise ValueError("Detection output missing list field 'pii_detections'")
 
         validated = []
-        for item in data.get("pii_detections", []):
+        for item in items:
+            if not isinstance(item, dict) or not item.get("content"):
+                raise ValueError(f"Malformed detection item: {item!r}")
             det = PIIDetection(
                 type=item.get("type", "UNKNOWN"),
                 content=item.get("content", ""),
@@ -127,13 +131,16 @@ class TextBasedOutput:
     def from_dict(cls, data: Dict) -> "TextBasedOutput":
         """Parse and validate text-based output"""
         if not isinstance(data, dict):
-            logger.warning("Invalid output format, returning empty")
-            return cls()
+            raise ValueError("Detection output is not a JSON object")
+        items = data.get("pii_detections")
+        if not isinstance(items, list):
+            raise ValueError("Detection output missing list field 'pii_detections'")
 
         validated = []
-        for item in data.get("pii_detections", []):
-            if item.get("content") and item.get("type"):
-                validated.append(item)
+        for item in items:
+            if not isinstance(item, dict) or not item.get("content") or not item.get("type"):
+                raise ValueError(f"Malformed detection item: {item!r}")
+            validated.append(item)
 
         logger.info(
             f"Text-based output validation successful: {len(validated)} detections"

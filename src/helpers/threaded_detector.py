@@ -59,11 +59,15 @@ def detect_pii_in_text(
     # Robustly extract JSON (handles control chars, code fences, <response>
     # wrappers/preamble, and truncation). One shared parser across all paths.
     json_data = extract_json_dict(content)
-    if json_data is not None:
-        return TextBasedOutput.from_dict(json_data).pii_detections
-
-    logger.warning("No valid JSON found in response")
-    return []
+    if json_data is None:
+        # Fail closed: the chunk is recorded in failed_chunks and the
+        # detection handler fails the job. An explicit {"pii_detections": []}
+        # remains the only zero-detection result.
+        raise RuntimeError(
+            "Detection response contained no parseable JSON; "
+            "refusing to treat it as zero detections"
+        )
+    return TextBasedOutput.from_dict(json_data).pii_detections
 
 
 def run_threaded_pii_detection(

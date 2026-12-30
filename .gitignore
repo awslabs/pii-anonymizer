@@ -74,7 +74,6 @@ test-data-output/
 temp/
 tmp/
 data/output/
-tests/
 
 # Test result files (generated during development)
 *_TEST_*.md
@@ -139,3 +138,7 @@ node_modules/
 infra/terraform/modules/lambda_function.zip
 infra/terraform/modules/pii_anonymizer_layer.zip
 infra/terraform/modules/ffmpeg_layer.zip
+
+# Unit tests
+!tests/
+!tests/test_*.py

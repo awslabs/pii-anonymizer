@@ -147,6 +147,13 @@ def _handle(event, context):
             f"failing job to avoid silently missing PII. Details: {failed}"
         )
 
+    # Explicit zero-detection marker: reaching here means every chunk
+    # parsed successfully (failures raise above), so an empty list is a
+    # real "no PII found", not a swallowed parse failure.
+    result["detection_status"] = "explicit_zero" if not dets else "detections_found"
+    if not dets:
+        logger.info(f"Explicit zero detections for {source_key}")
+
     # Store result in S3 — use job_id for shared intermediate folder
     filename = os.path.basename(source_key)
     safe_name = filename.replace(".", "_")
