@@ -272,20 +272,24 @@ def parse_llm_response(response):
         # and truncation). Returns None only if truly unrecoverable.
         pii_data = extract_json_dict(content)
         if pii_data is None:
-            logger.warning("No parseable JSON found in the response")
-            return []
+            # Fail closed: unparseable output is not evidence of zero PII.
+            raise RuntimeError(
+                "Detection response contained no parseable JSON; "
+                "refusing to treat it as zero detections"
+            )
 
         # Validate and return detections
         validated_output = ImageBasedOutput.from_dict(pii_data)
         return validated_output.pii_detections
 
-    except ValueError as e:
-        logger.error(f"Validation error: {str(e)}")
-        return []
+    except RuntimeError:
+        raise
     except Exception as e:
         logger.error(f"Error parsing LLM response: {str(e)}")
-        traceback.print_exc()
-        return []
+        raise RuntimeError(
+            f"Detection response could not be validated: {e}; "
+            "refusing to treat it as zero detections"
+        ) from e
 
 
 def parse_text_response(response):
